@@ -119,3 +119,14 @@ func TestWarnMetricsExposure(t *testing.T) {
 		})
 	}
 }
+
+func TestSkipSecretsStillRequiresServerSecretPath(t *testing.T) {
+	path := t.TempDir() + "/server.yaml"
+	if err := os.WriteFile(path, []byte("listen_udp: 127.0.0.1:4400\nagents:\n  a: {}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	err := runCheckConfig([]string{"--role", "server", "--config", path, "--skip-secrets"})
+	if err == nil || !strings.Contains(err.Error(), "secret_file") {
+		t.Fatalf("expected missing secret_file, got %v", err)
+	}
+}

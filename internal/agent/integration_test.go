@@ -33,7 +33,7 @@ func TestForwardAndReverse(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startServer(t, ctx, server.Config{
+	serverMetrics := startServer(t, ctx, server.Config{
 		ListenUDP: serverAddr,
 		Agents: []server.AgentConfig{{
 			ID:         "dgx",
@@ -42,20 +42,56 @@ func TestForwardAndReverse(t *testing.T) {
 			Reverse:    map[string]string{"ssh": serverReverseListen},
 		}},
 	})
-	startAgent(t, ctx, agent.Config{
+	agentMetrics := startAgent(t, ctx, agent.Config{
 		Server:     serverAddr,
 		AgentID:    "dgx",
 		SecretFile: writeSecretFile(t, secret),
 		Forward:    map[string]string{"ollama": agentListen},
 		Reverse:    map[string]string{"ssh": reverseTarget},
 	})
-	waitForTCP(t, agentListen)
-	waitForTCP(t, serverReverseListen)
+	waitForAgentConnected(t, agentMetrics, serverMetrics)
 
 	assertProbe(t, serverAddr, "dgx", writeSecretFile(t, secret), protocol.DirectionForward, "ollama")
 	assertProbe(t, serverAddr, "dgx", writeSecretFile(t, secret), protocol.DirectionReverse, "ssh")
 	assertRoundTrip(t, agentListen, "ping", "forward:ping")
 	assertRoundTrip(t, serverReverseListen, "pong", "reverse:pong")
+}
+
+func TestMaxConnectionsSharedByForwardAndReverse(t *testing.T) {
+	secret := testSecret(3)
+	forwardTarget, stopForward := startHoldingTCPServer(t)
+	defer stopForward()
+	reverseTarget, stopReverse := startPrefixServer(t, "reverse:")
+	defer stopReverse()
+	serverAddr := freeUDPAddr(t)
+	forwardListen := freeTCPAddr(t)
+	reverseListen := freeTCPAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	serverMetrics := startServer(t, ctx, server.Config{ListenUDP: serverAddr, Agents: []server.AgentConfig{{
+		ID: "dgx", SecretFile: writeSecretFile(t, secret),
+		Forward: map[string]string{"held": forwardTarget}, Reverse: map[string]string{"ssh": reverseListen},
+	}}})
+	m := startAgent(t, ctx, agent.Config{Server: serverAddr, AgentID: "dgx", SecretFile: writeSecretFile(t, secret),
+		Forward: map[string]string{"held": forwardListen}, Reverse: map[string]string{"ssh": reverseTarget}, MaxConnections: 1})
+	waitForAgentConnected(t, m, serverMetrics)
+
+	forwardConn, err := net.DialTimeout("tcp", forwardListen, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = forwardConn.Close() })
+	if _, err := forwardConn.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return m.BytesClientToTarget.Load() == 1 })
+
+	// The forward connection holds the single agent slot. The reverse listener
+	// must therefore reject another connection until that forward connection ends.
+	assertClosedWithoutResponse(t, reverseListen)
+	forwardConn.Close()
+	waitFor(t, func() bool { return m.ActiveTCPConnections.Load() == 0 })
+	assertRoundTrip(t, reverseListen, "reused", "reverse:reused")
 }
 
 func TestReverseACLRejectsMissingService(t *testing.T) {
@@ -64,7 +100,7 @@ func TestReverseACLRejectsMissingService(t *testing.T) {
 	badReverseListen := freeTCPAddr(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startServer(t, ctx, server.Config{
+	serverMetrics := startServer(t, ctx, server.Config{
 		ListenUDP: serverAddr,
 		Agents: []server.AgentConfig{{
 			ID:         "dgx",
@@ -72,48 +108,59 @@ func TestReverseACLRejectsMissingService(t *testing.T) {
 			Reverse:    map[string]string{"ssh": badReverseListen},
 		}},
 	})
-	startAgent(t, ctx, agent.Config{
+	agentMetrics := startAgent(t, ctx, agent.Config{
 		Server:     serverAddr,
 		AgentID:    "dgx",
 		SecretFile: writeSecretFile(t, secret),
 		Reverse:    map[string]string{"other": "127.0.0.1:1"},
 	})
-	waitForTCP(t, badReverseListen)
+	waitForAgentConnected(t, agentMetrics, serverMetrics)
 	assertClosedWithoutResponse(t, badReverseListen)
 }
 
-func startServer(t *testing.T, ctx context.Context, cfg server.Config) {
+func runTestService(t *testing.T, ctx context.Context, run func(context.Context) error) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- run(ctx) }()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("service: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Error("service failed to stop")
+		}
+	})
+}
+
+func startServer(t *testing.T, ctx context.Context, cfg server.Config) *metrics.Metrics {
 	t.Helper()
 	server.ApplyDefaults(&cfg)
 	cfg.HandshakeTimeout = time.Second
 	cfg.DialTimeout = time.Second
-	go func() {
-		err := server.New(cfg, logging.New("text", "error"), metrics.New()).Run(ctx)
-		if err != nil && ctx.Err() == nil {
-			t.Errorf("server failed: %v", err)
-		}
-	}()
-	time.Sleep(150 * time.Millisecond)
+	m := metrics.New()
+	srv := server.New(cfg, logging.New("text", "error"), m)
+	runTestService(t, ctx, srv.Run)
+	return m
 }
 
-func startAgent(t *testing.T, ctx context.Context, cfg agent.Config) {
+func startAgent(t *testing.T, ctx context.Context, cfg agent.Config) *metrics.Metrics {
 	t.Helper()
 	agent.ApplyDefaults(&cfg)
 	cfg.ConnectTimeout = time.Second
 	cfg.HandshakeTimeout = time.Second
 	cfg.ReconnectDelay = 100 * time.Millisecond
-	go func() {
-		secret, err := auth.LoadSecretFile(cfg.SecretFile)
-		if err != nil {
-			t.Errorf("load agent secret: %v", err)
-			return
-		}
-		err = agent.New(cfg, secret, logging.New("text", "error"), metrics.New()).Run(ctx)
-		if err != nil && ctx.Err() == nil {
-			t.Errorf("agent failed: %v", err)
-		}
-	}()
-	time.Sleep(250 * time.Millisecond)
+	m := metrics.New()
+	secret, err := auth.LoadSecretFile(cfg.SecretFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := agent.New(cfg, secret, logging.New("text", "error"), m)
+	runTestService(t, ctx, a.Run)
+	return m
 }
 
 func startPrefixServer(t *testing.T, prefix string) (string, func()) {
@@ -140,6 +187,26 @@ func startPrefixServer(t *testing.T, prefix string) (string, func()) {
 		}
 	}()
 	return ln.Addr().String(), func() { _ = ln.Close() }
+}
+
+func startHoldingTCPServer(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { defer conn.Close(); _, _ = io.Copy(io.Discard, conn) }()
+		}
+	}()
+	return ln.Addr().String(), func() { _ = ln.Close(); <-done }
 }
 
 func assertRoundTrip(t *testing.T, addr, msg, want string) {
@@ -232,18 +299,24 @@ func assertClosedWithoutResponse(t *testing.T, addr string) {
 	}
 }
 
-func waitForTCP(t *testing.T, addr string) {
+func waitForAgentConnected(t *testing.T, m, serverMetrics *metrics.Metrics) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	waitFor(t, func() bool {
+		s := m.Status()
+		return s.Connected != nil && *s.Connected && len(serverMetrics.Status().ConnectedAgents) == 1
+	})
+}
+
+func waitFor(t *testing.T, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		conn, err := net.DialTimeout("tcp", addr, 50*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
+		if condition() {
 			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("timed out waiting for %s", addr)
+	t.Fatal("condition did not become true before timeout")
 }
 
 func freeTCPAddr(t *testing.T) string {
@@ -283,4 +356,96 @@ func writeSecretFile(t *testing.T, secret []byte) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestTunnelShutdown(t *testing.T) {
+	for _, role := range []string{"agent", "server", "timeout"} {
+		t.Run(role, func(t *testing.T) {
+			target, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer target.Close()
+			key := testSecret(4)
+			path := writeSecretFile(t, key)
+			addr, listen := freeUDPAddr(t), freeTCPAddr(t)
+			sm, am := metrics.New(), metrics.New()
+			log := logging.New("text", "error")
+			srv := server.New(server.Config{ListenUDP: addr, Agents: []server.AgentConfig{{ID: "a", SecretFile: path, Forward: map[string]string{"echo": target.Addr().String()}}}}, log, sm)
+			timeout := 2 * time.Second
+			if role == "timeout" {
+				timeout = 150 * time.Millisecond
+			}
+			a := agent.New(agent.Config{Server: addr, AgentID: "a", SecretFile: path, Forward: map[string]string{"echo": listen}, ReconnectDelay: 50 * time.Millisecond, ShutdownTimeout: timeout}, key, log, am)
+			ctx, stop := context.WithCancel(context.Background())
+			defer stop()
+			done := make(chan error, 1)
+			if role == "server" {
+				go func() { done <- srv.Run(ctx) }()
+				runTestService(t, context.Background(), a.Run)
+			} else {
+				runTestService(t, context.Background(), srv.Run)
+				go func() { done <- a.Run(ctx) }()
+			}
+			waitForAgentConnected(t, am, sm)
+			client, err := net.DialTimeout("tcp", listen, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			target.SetDeadline(time.Now().Add(2 * time.Second))
+			peer, err := target.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			client.SetDeadline(time.Now().Add(3 * time.Second))
+			peer.SetDeadline(time.Now().Add(3 * time.Second))
+			transfer := func(from, to net.Conn) {
+				t.Helper()
+				if _, err := from.Write([]byte("hello")); err != nil {
+					t.Fatal(err)
+				}
+				var buf [5]byte
+				if _, err := io.ReadFull(to, buf[:]); err != nil || string(buf[:]) != "hello" {
+					t.Fatalf("read %q: %v", buf, err)
+				}
+			}
+			transfer(client, peer)
+			started := time.Now()
+			stop()
+			if role == "timeout" {
+				select {
+				case err := <-done:
+					if err == nil || time.Since(started) < timeout {
+						t.Fatalf("expected shutdown timeout, got %v after %v", err, time.Since(started))
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("shutdown ignored deadline")
+				}
+				if _, err := client.Read(make([]byte, 1)); err == nil || os.IsTimeout(err) {
+					t.Fatalf("expected connection closure, got %v", err)
+				}
+				return
+			}
+			waitFor(t, func() bool {
+				if role == "server" {
+					return sm.QUICConnections.Load() == 0
+				}
+				return am.QUICConnections.Load() == 0
+			})
+			transfer(peer, client)
+			transfer(client, peer)
+			client.Close()
+			peer.Close()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("did not drain")
+			}
+		})
+	}
 }

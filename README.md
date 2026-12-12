@@ -373,9 +373,14 @@ keepalive          20s
 max-connections    100
 max-streams        100
 max-pending-dials  20
+shutdown-timeout   30s
 ```
 
-Agent reconnects use exponential backoff starting at `reconnect-delay` (1s by default) and capped at one minute. The delay resets after a connection has remained stable for at least one minute.
+The agent shares `max_connections` across forward and reverse TCP connections. At capacity, it rejects new connections in either direction until a slot becomes available.
+
+Agent reconnects use exponential backoff starting at `reconnect-delay` (1s by default). Each retry waits for 80–100% of the current delay to spread out simultaneous reconnects. The delay doubles up to one minute, or the configured starting delay if larger. It resets after a connection has remained stable for at least one minute.
+
+On SIGINT or SIGTERM, Mule stops accepting new tunnels and waits up to `--shutdown-timeout` for active tunnels to finish. If the deadline expires, Mule closes the remaining connections and exits with an error. Allow enough time for this when configuring a service supervisor.
 
 For SSH and Ollama, consider:
 
@@ -467,6 +472,8 @@ loginctl enable-linger "$USER"
 ```
 
 ## Metrics
+
+Traffic counters update as bytes are written, including during long-running connections.
 
 Prometheus metrics are disabled by default:
 

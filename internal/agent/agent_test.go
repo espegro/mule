@@ -1,6 +1,9 @@
 package agent
 
 import (
+	"context"
+	"errors"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -92,5 +95,27 @@ func TestValidateConfigRejectsNegativeReconnectDelay(t *testing.T) {
 	}
 	if err := ValidateConfig(cfg); err == nil {
 		t.Fatal("expected negative reconnect delay to be rejected")
+	}
+}
+
+func TestJitterDelay(t *testing.T) {
+	for _, delay := range []time.Duration{1, time.Second, time.Minute, 2 * time.Minute} {
+		for range 100 {
+			if got := jitterDelay(delay); got < delay-delay/5 || got > delay {
+				t.Fatalf("jitterDelay(%v) = %v", delay, got)
+			}
+		}
+	}
+}
+
+func TestAcceptForwardReturnsListenerError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.Close()
+	a := &Agent{}
+	if err := a.acceptForward(context.Background(), ln, "web", make(chan struct{}, 1)); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("lost listener error: %v", err)
 	}
 }

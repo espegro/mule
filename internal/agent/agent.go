@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	jitter "math/rand/v2"
 	"net"
 	"os"
 	"sync"
@@ -25,6 +26,7 @@ const (
 )
 
 type Config struct {
+	ShutdownTimeout  time.Duration
 	Server           string
 	AgentID          string
 	SecretFile       string
@@ -59,6 +61,7 @@ type Agent struct {
 	secret  []byte
 	log     *logging.Logger
 	metrics *metrics.Metrics
+	workers transport.Group
 
 	mu   sync.Mutex
 	conn *quic.Conn
@@ -149,7 +152,10 @@ func (a *Agent) Run(ctx context.Context) error {
 	}
 	a.metrics.ConfigureAgent(a.cfg.AgentID, a.cfg.Server)
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	sem := make(chan struct{}, a.cfg.MaxConnections)
+	errCh := make(chan error, 1)
 	var listeners []net.Listener
 	defer func() {
 		for _, ln := range listeners {
@@ -164,15 +170,26 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		listeners = append(listeners, ln)
 		a.log.Info("forward_listener_started", "role", "agent", "agent_id", a.cfg.AgentID, "service", service, "listener_address", addr)
-		go a.acceptForward(ctx, ln, service, sem)
+		a.workers.Go(func() {
+			if err := a.acceptForward(ctx, ln, service, sem); err != nil && ctx.Err() == nil {
+				select {
+				case errCh <- fmt.Errorf("forward listener %q failed: %w", service, err):
+				case <-ctx.Done():
+				}
+			}
+		})
 	}
-	go a.maintainConnection(ctx)
-	<-ctx.Done()
+	a.workers.Go(func() { a.maintainConnection(ctx, sem) })
+	select {
+	case <-ctx.Done():
+	case err := <-errCh:
+		cancel()
+		return err
+	}
 	for _, ln := range listeners {
 		_ = ln.Close()
 	}
-	a.closeConn()
-	return nil
+	return a.workers.Drain(a.cfg.ShutdownTimeout)
 }
 
 func ValidateConfig(cfg Config) error {
@@ -216,15 +233,16 @@ func ValidateConfig(cfg Config) error {
 	return nil
 }
 
-func (a *Agent) maintainConnection(ctx context.Context) {
+func (a *Agent) maintainConnection(ctx context.Context, sem chan struct{}) {
 	reconnectDelay := a.cfg.ReconnectDelay
 	for ctx.Err() == nil {
 		a.log.Debug("server_connect_started", "role", "agent", "agent_id", a.cfg.AgentID, "peer_address", a.cfg.Server)
 		conn, err := a.dial(ctx)
 		if err != nil {
 			a.log.Debug("server_connect_error", "role", "agent", "agent_id", a.cfg.AgentID, "peer_address", a.cfg.Server, "error", err)
-			a.log.Warn("server_connect_failed", "role", "agent", "agent_id", a.cfg.AgentID, "reason", "connect_failed", "retry_delay_ms", reconnectDelay.Milliseconds())
-			if !waitForReconnect(ctx, reconnectDelay) {
+			delay := jitterDelay(reconnectDelay)
+			a.log.Warn("server_connect_failed", "role", "agent", "agent_id", a.cfg.AgentID, "reason", "connect_failed", "retry_delay_ms", delay.Milliseconds())
+			if !waitForReconnect(ctx, delay) {
 				return
 			}
 			reconnectDelay = nextReconnectDelay(reconnectDelay, a.cfg.ReconnectDelay)
@@ -235,15 +253,20 @@ func (a *Agent) maintainConnection(ctx context.Context) {
 		a.metrics.QUICConnections.Add(1)
 		a.metrics.SetAgentConnected(a.cfg.AgentID, true)
 		a.log.Info("server_connected", "role", "agent", "agent_id", a.cfg.AgentID, "peer_address", a.cfg.Server)
-		a.acceptReverse(ctx, conn)
-		a.clearConn(conn)
+		a.acceptReverse(ctx, conn, sem)
+		if ctx.Err() == nil {
+			a.clearConn(conn)
+		}
 		a.metrics.QUICConnections.Add(-1)
 		a.metrics.SetAgentConnected(a.cfg.AgentID, false)
+		if ctx.Err() != nil {
+			return
+		}
 		a.log.Info("server_disconnected", "role", "agent", "agent_id", a.cfg.AgentID, "peer_address", a.cfg.Server)
 		if time.Since(connectedAt) >= stableConnectionMinimum {
 			reconnectDelay = a.cfg.ReconnectDelay
 		}
-		if !waitForReconnect(ctx, reconnectDelay) {
+		if !waitForReconnect(ctx, jitterDelay(reconnectDelay)) {
 			return
 		}
 		reconnectDelay = nextReconnectDelay(reconnectDelay, a.cfg.ReconnectDelay)
@@ -259,6 +282,11 @@ func waitForReconnect(ctx context.Context, delay time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+// Spread simultaneous reconnects without exceeding the backoff cap.
+func jitterDelay(delay time.Duration) time.Duration {
+	return delay - time.Duration(jitter.Int64N(int64(delay/5)+1))
 }
 
 func nextReconnectDelay(current, base time.Duration) time.Duration {
@@ -330,18 +358,18 @@ func (a *Agent) closeConn() {
 	}
 }
 
-func (a *Agent) acceptForward(ctx context.Context, ln net.Listener, service string, sem chan struct{}) {
+func (a *Agent) acceptForward(ctx context.Context, ln net.Listener, service string, sem chan struct{}) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			return
+			return err
 		}
 		select {
 		case sem <- struct{}{}:
-			go func() {
+			a.workers.Go(func() {
 				defer func() { <-sem }()
 				a.handleForwardTCP(ctx, conn, service, ln.Addr().String())
-			}()
+			})
 		default:
 			_ = conn.Close()
 		}
@@ -399,24 +427,22 @@ func (a *Agent) handleForwardTCP(ctx context.Context, tcpConn net.Conn, service,
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
-	count := transport.Pipe(tcpConn, stream)
-	a.metrics.BytesClientToTarget.Add(count.AToB)
-	a.metrics.BytesTargetToClient.Add(count.BToA)
+	count := transport.Pipe(conn.Context(), tcpConn, stream, &a.metrics.BytesClientToTarget, &a.metrics.BytesTargetToClient)
 	a.log.Info("connection_closed", "role", "agent", "agent_id", a.cfg.AgentID, "service", service, "direction", "forward", "connection_id", connectionID, "duration_ms", time.Since(start).Milliseconds(), "bytes_client_to_target", count.AToB, "bytes_target_to_client", count.BToA)
 }
 
-func (a *Agent) acceptReverse(ctx context.Context, conn *quic.Conn) {
+func (a *Agent) acceptReverse(ctx context.Context, conn *quic.Conn, sem chan struct{}) {
 	for {
 		stream, err := conn.AcceptStream(ctx)
 		if err != nil {
 			return
 		}
 		a.log.Debug("stream_accepted", "role", "agent", "agent_id", a.cfg.AgentID, "direction", "reverse")
-		go a.handleReverseStream(ctx, stream)
+		a.workers.Go(func() { a.handleReverseStream(ctx, conn, stream, sem) })
 	}
 }
 
-func (a *Agent) handleReverseStream(ctx context.Context, stream *quic.Stream) {
+func (a *Agent) handleReverseStream(ctx context.Context, conn *quic.Conn, stream *quic.Stream, sem chan struct{}) {
 	a.metrics.StreamsTotal.Add(1)
 	a.metrics.ActiveQUICStreams.Add(1)
 	defer a.metrics.ActiveQUICStreams.Add(-1)
@@ -434,6 +460,14 @@ func (a *Agent) handleReverseStream(ctx context.Context, stream *quic.Stream) {
 	target, ok := a.cfg.Reverse[frame.Service]
 	if !ok {
 		_ = protocol.WriteFrame(stream, protocol.Frame{Type: protocol.TypeError, Code: protocol.ErrorUnauthorized})
+		_ = stream.Close()
+		return
+	}
+	select {
+	case sem <- struct{}{}:
+		defer func() { <-sem }()
+	default:
+		_ = protocol.WriteFrame(stream, protocol.Frame{Type: protocol.TypeError, Code: protocol.ErrorOverloaded})
 		_ = stream.Close()
 		return
 	}
@@ -458,9 +492,7 @@ func (a *Agent) handleReverseStream(ctx context.Context, stream *quic.Stream) {
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
-	count := transport.Pipe(tcpConn, stream)
-	a.metrics.BytesClientToTarget.Add(count.BToA)
-	a.metrics.BytesTargetToClient.Add(count.AToB)
+	count := transport.Pipe(conn.Context(), tcpConn, stream, &a.metrics.BytesTargetToClient, &a.metrics.BytesClientToTarget)
 	a.log.Info("connection_closed", "role", "agent", "agent_id", a.cfg.AgentID, "service", frame.Service, "direction", "reverse", "connection_id", frame.ConnectionID, "duration_ms", time.Since(start).Milliseconds(), "bytes_client_to_target", count.BToA, "bytes_target_to_client", count.AToB)
 }
 

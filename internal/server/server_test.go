@@ -40,6 +40,41 @@ func TestValidateConfigRejectsInvalidLimits(t *testing.T) {
 	}
 }
 
+func TestValidateConfigRequiresSecretFile(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.Agents[0].SecretFile = ""
+	if err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "secret_file") {
+		t.Fatalf("expected secret_file error, got %v", err)
+	}
+}
+
+func TestRouteLookups(t *testing.T) {
+	cfg := validTestConfig()
+	cfg.Agents = append(cfg.Agents, AgentConfig{
+		ID: "other", SecretFile: "/tmp/other.key",
+		Forward: map[string]string{"api": "127.0.0.1:4000"},
+		Reverse: map[string]string{"worker": "127.0.0.1:5000"},
+	})
+	cfg.Agents[0].Reverse = map[string]string{"metrics": "127.0.0.1:3001"}
+	s := New(cfg, nil, nil)
+
+	if target, ok := s.forwardTarget("test", "web"); !ok || target != "127.0.0.1:3000" {
+		t.Fatalf("forward lookup = %q, %v", target, ok)
+	}
+	if target, ok := s.forwardTarget("other", "api"); !ok || target != "127.0.0.1:4000" {
+		t.Fatalf("second agent forward lookup = %q, %v", target, ok)
+	}
+	if _, ok := s.forwardTarget("missing", "web"); ok {
+		t.Fatal("unexpected forward route for missing agent")
+	}
+	if !s.reverseAllowed("test", "metrics") || !s.reverseAllowed("other", "worker") {
+		t.Fatal("expected configured reverse routes to be allowed")
+	}
+	if s.reverseAllowed("test", "worker") || s.reverseAllowed("missing", "metrics") {
+		t.Fatal("unexpected reverse route authorization")
+	}
+}
+
 func TestLoadConfigRejectsUnknownField(t *testing.T) {
 	path := t.TempDir() + "/server.yaml"
 	data := []byte("listen_udp: :4400\nmax_pending_dials: 10\nagnts:\n  test:\n    secret_file: /tmp/test.key\n")

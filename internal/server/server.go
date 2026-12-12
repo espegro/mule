@@ -27,6 +27,7 @@ type AgentConfig struct {
 }
 
 type Config struct {
+	ShutdownTimeout  time.Duration
 	ListenUDP        string
 	Agents           []AgentConfig
 	HandshakeTimeout time.Duration
@@ -58,6 +59,8 @@ type Server struct {
 	cfg     Config
 	log     *logging.Logger
 	metrics *metrics.Metrics
+	workers transport.Group
+	agents  map[string]AgentConfig
 
 	mu    sync.Mutex
 	conns map[string]*quic.Conn
@@ -131,7 +134,14 @@ func ApplyDefaults(cfg *Config) {
 }
 
 func New(cfg Config, log *logging.Logger, metrics *metrics.Metrics) *Server {
-	return &Server{cfg: cfg, log: log, metrics: metrics, conns: make(map[string]*quic.Conn)}
+	s := &Server{
+		cfg: cfg, log: log, metrics: metrics, conns: make(map[string]*quic.Conn),
+		agents: make(map[string]AgentConfig, len(cfg.Agents)),
+	}
+	for _, agent := range cfg.Agents {
+		s.agents[agent.ID] = agent
+	}
+	return s
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -186,7 +196,7 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 			listeners = append(listeners, l)
 			s.log.Info("reverse_listener_started", "role", "server", "agent_id", agent.ID, "service", service, "listener_address", addr)
-			go s.acceptReverse(runCtx, l, agent.ID, service, reverseConnections, errCh)
+			s.workers.Go(func() { s.acceptReverse(runCtx, l, agent.ID, service, reverseConnections, errCh) })
 		}
 	}
 	go func() {
@@ -231,12 +241,12 @@ func (s *Server) Run(ctx context.Context) error {
 			return fmt.Errorf("reverse listener failed: %w", err)
 		case <-runCtx.Done():
 			s.log.Info("shutdown", "role", "server")
-			return nil
+			return s.workers.Drain(s.cfg.ShutdownTimeout)
 		}
 		if err != nil {
 			if runCtx.Err() != nil {
 				s.log.Info("shutdown", "role", "server")
-				return nil
+				return s.workers.Drain(s.cfg.ShutdownTimeout)
 			}
 			return err
 		}
@@ -277,7 +287,7 @@ func (s *Server) Run(ctx context.Context) error {
 		s.metrics.QUICConnections.Add(1)
 		s.metrics.SetAgentConnected(agentID, true)
 		s.log.Info("agent_connected", "role", "server", "agent_id", agentID, "peer_address", conn.RemoteAddr().String())
-		go s.handleAgent(runCtx, agentID, conn, dials)
+		s.workers.Go(func() { s.handleAgent(runCtx, agentID, conn, dials) })
 	}
 }
 
@@ -320,6 +330,9 @@ func ValidateConfig(cfg Config) error {
 	for _, agent := range cfg.Agents {
 		if err := config.ValidateClientID(agent.ID); err != nil {
 			return err
+		}
+		if agent.SecretFile == "" {
+			return fmt.Errorf("agent %q secret_file is required", agent.ID)
 		}
 		if _, ok := seen[agent.ID]; ok {
 			return fmt.Errorf("duplicate agent %q", agent.ID)
@@ -384,7 +397,9 @@ func (s *Server) closeConnections() {
 
 func (s *Server) handleAgent(ctx context.Context, agentID string, conn *quic.Conn, dials chan struct{}) {
 	defer func() {
-		s.unregister(agentID, conn)
+		if ctx.Err() == nil {
+			s.unregister(agentID, conn)
+		}
 		s.metrics.QUICConnections.Add(-1)
 		s.metrics.SetAgentConnected(agentID, false)
 		s.log.Info("agent_disconnected", "role", "server", "agent_id", agentID, "peer_address", conn.RemoteAddr().String())
@@ -395,7 +410,7 @@ func (s *Server) handleAgent(ctx context.Context, agentID string, conn *quic.Con
 			return
 		}
 		s.log.Debug("stream_accepted", "role", "server", "agent_id", agentID)
-		go s.handleAgentStream(ctx, agentID, stream, dials)
+		s.workers.Go(func() { s.handleAgentStream(ctx, agentID, conn, stream, dials) })
 	}
 }
 
@@ -420,7 +435,7 @@ func (s *Server) handleProbeConnection(ctx context.Context, agentID string, conn
 	}
 }
 
-func (s *Server) handleAgentStream(ctx context.Context, agentID string, stream *quic.Stream, dials chan struct{}) {
+func (s *Server) handleAgentStream(ctx context.Context, agentID string, conn *quic.Conn, stream *quic.Stream, dials chan struct{}) {
 	s.metrics.StreamsTotal.Add(1)
 	s.metrics.ActiveQUICStreams.Add(1)
 	defer s.metrics.ActiveQUICStreams.Add(-1)
@@ -481,9 +496,7 @@ func (s *Server) handleAgentStream(ctx context.Context, agentID string, stream *
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
-	count := transport.Pipe(tcpConn, stream)
-	s.metrics.BytesClientToTarget.Add(count.BToA)
-	s.metrics.BytesTargetToClient.Add(count.AToB)
+	count := transport.Pipe(conn.Context(), tcpConn, stream, &s.metrics.BytesTargetToClient, &s.metrics.BytesClientToTarget)
 	s.log.Info("connection_closed", "role", "server", "agent_id", agentID, "service", frame.Service, "direction", "forward", "connection_id", frame.ConnectionID, "duration_ms", time.Since(start).Milliseconds(), "bytes_client_to_target", count.BToA, "bytes_target_to_client", count.AToB)
 }
 
@@ -528,23 +541,13 @@ func (s *Server) handleProbe(ctx context.Context, agentID string, stream *quic.S
 }
 
 func (s *Server) forwardTarget(agentID, service string) (string, bool) {
-	for _, agent := range s.cfg.Agents {
-		if agent.ID == agentID {
-			target, ok := agent.Forward[service]
-			return target, ok
-		}
-	}
-	return "", false
+	target, ok := s.agents[agentID].Forward[service]
+	return target, ok
 }
 
 func (s *Server) reverseAllowed(agentID, service string) bool {
-	for _, agent := range s.cfg.Agents {
-		if agent.ID == agentID {
-			_, ok := agent.Reverse[service]
-			return ok
-		}
-	}
-	return false
+	_, ok := s.agents[agentID].Reverse[service]
+	return ok
 }
 
 func (s *Server) acceptReverse(ctx context.Context, ln net.Listener, agentID, service string, sem chan struct{}, errCh chan<- error) {
@@ -562,10 +565,10 @@ func (s *Server) acceptReverse(ctx context.Context, ln net.Listener, agentID, se
 		}
 		select {
 		case sem <- struct{}{}:
-			go func() {
+			s.workers.Go(func() {
 				defer func() { <-sem }()
 				s.handleReverseTCP(ctx, tcpConn, agentID, service, ln.Addr().String())
-			}()
+			})
 		default:
 			_ = tcpConn.Close()
 			s.log.Warn("reverse_rejected", "role", "server", "agent_id", agentID, "service", service, "reason", "connection_limit")
@@ -617,9 +620,7 @@ func (s *Server) handleReverseTCP(ctx context.Context, tcpConn net.Conn, agentID
 		return
 	}
 	_ = stream.SetDeadline(time.Time{})
-	count := transport.Pipe(tcpConn, stream)
-	s.metrics.BytesClientToTarget.Add(count.AToB)
-	s.metrics.BytesTargetToClient.Add(count.BToA)
+	count := transport.Pipe(conn.Context(), tcpConn, stream, &s.metrics.BytesClientToTarget, &s.metrics.BytesTargetToClient)
 	s.log.Info("connection_closed", "role", "server", "agent_id", agentID, "service", service, "direction", "reverse", "connection_id", connectionID, "duration_ms", time.Since(start).Milliseconds(), "bytes_client_to_target", count.AToB, "bytes_target_to_client", count.BToA)
 }
 

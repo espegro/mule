@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Drain active tunnels on SIGINT and SIGTERM up to `--shutdown-timeout`, including when metrics are enabled.
+- Release blocked TCP connections on transport errors and publish byte counts during transfers.
+- Share the agent connection limit across forward and reverse services, report forward listener failures and stagger reconnects.
+- Require a server secret path even with `check-config --skip-secrets` and index service lookups by agent ID.
+
 ## v2.0.6 - 2026-10-10
 
 - Close active server connections during shutdown so agents can reconnect cleanly.

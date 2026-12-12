@@ -219,6 +219,7 @@ Example:
 	log := logging.New(common.LogFormat, common.LogLevel)
 	warnMetricsExposure(log, common.MetricsListen)
 	m := metrics.New()
+	cfg.ShutdownTimeout = common.ShutdownTimeout
 	return runWithMetrics(common, m, func(ctx context.Context) error {
 		return server.New(cfg, log, m).Run(ctx)
 	})
@@ -254,7 +255,7 @@ Example:
 	fs.DurationVar(&cfg.ConnectTimeout, "connect-timeout", 10*time.Second, "QUIC connect timeout")
 	fs.DurationVar(&cfg.HandshakeTimeout, "handshake-timeout", 10*time.Second, "QUIC/stream handshake timeout")
 	fs.DurationVar(&cfg.IdleTimeout, "idle-timeout", 5*time.Minute, "QUIC idle timeout")
-	fs.IntVar(&cfg.MaxConnections, "max-connections", 100, "maximum concurrent local TCP connections")
+	fs.IntVar(&cfg.MaxConnections, "max-connections", 100, "maximum combined forward and reverse TCP connections")
 	fs.DurationVar(&cfg.KeepAlive, "keepalive", 20*time.Second, "QUIC keepalive period")
 	fs.DurationVar(&cfg.ReconnectDelay, "reconnect-delay", time.Second, "delay between reconnect attempts")
 	if err := parseFlags(fs, args); err != nil {
@@ -307,6 +308,7 @@ Example:
 	log := logging.New(common.LogFormat, common.LogLevel)
 	warnMetricsExposure(log, common.MetricsListen)
 	m := metrics.New()
+	cfg.ShutdownTimeout = common.ShutdownTimeout
 	return runWithMetrics(common, m, func(ctx context.Context) error {
 		return agent.New(cfg, secret, log, m).Run(ctx)
 	})
@@ -669,26 +671,20 @@ func runWithMetrics(common config.Common, m *metrics.Metrics, fn func(context.Co
 	defer stop()
 	ctx, cancel := context.WithCancel(signalCtx)
 	defer cancel()
-	errCh := make(chan error, 2)
-	if common.MetricsListen != "" {
-		go func() { errCh <- metrics.Serve(ctx, common.MetricsListen, m) }()
+	if common.MetricsListen == "" {
+		return fn(ctx)
 	}
-	go func() { errCh <- fn(ctx) }()
-	select {
-	case err := <-errCh:
+	metricsDone := make(chan error, 1)
+	go func() {
+		err := metrics.Serve(ctx, common.MetricsListen, m, common.ShutdownTimeout)
 		cancel()
-		return err
-	case <-signalCtx.Done():
-		cancel()
-		timeout := time.NewTimer(common.ShutdownTimeout)
-		defer timeout.Stop()
-		select {
-		case err := <-errCh:
-			return err
-		case <-timeout.C:
-			return errors.New("shutdown timed out")
-		}
-	}
+		metricsDone <- err
+	}()
+	// The tunnel owns its drain timeout. A fast metrics shutdown must not
+	// terminate the process while it is still forwarding traffic.
+	err := fn(ctx)
+	cancel()
+	return errors.Join(err, <-metricsDone)
 }
 
 func warnMetricsExposure(log *logging.Logger, addr string) {

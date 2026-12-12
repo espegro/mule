@@ -121,7 +121,7 @@ func (m *Metrics) Handler() http.Handler {
 	})
 }
 
-func Serve(ctx context.Context, addr string, m *Metrics) error {
+func Serve(ctx context.Context, addr string, m *Metrics, shutdownTimeout time.Duration) error {
 	if addr == "" {
 		return nil
 	}
@@ -136,9 +136,11 @@ func Serve(ctx context.Context, addr string, m *Metrics) error {
 	}()
 	select {
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), min(shutdownTimeout, 5*time.Second))
 		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			_ = srv.Close()
+		}
 		err := <-errCh
 		if err == http.ErrServerClosed {
 			return nil
